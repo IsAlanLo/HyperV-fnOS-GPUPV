@@ -1,8 +1,8 @@
-# HyperV-fnos-GPUPV
+# HyperV-fnOS-GPUPV
 
-Hyper-V **GPU-PV** 用於 fnOS HyperV vm
+Hyper-V **GPU-PV** 用於 fnOS Hyper-V VM
 
-已在 fnOS 1.20.0505 和 Windows 10 22h2 RTX 3060 Ti/RTX 5070 上測試
+已在 fnOS 1.20.0505 和 Windows 10 22H2（RTX 3060 Ti / RTX 5070）上測試
 
 ```
 Windows 主機                            Linux guest (fnOS / Debian / Ubuntu)
@@ -11,8 +11,9 @@ gpupv-windows.ps1                       gpupv-fnos.sh
   Check        看現況                      triage     哪一層壞了（不用 root）
   Auto         一行裝到好                  verify     五道 gate
   Deploy       同上，指定參數               setup      工具鏈 + 模組 + driverstore + 服務
-  ShowDriverStore / Push / Remote         driverstore / loaders / module / service …
-  FixMmio / AddPartition                  receive    HTTP 接收（沒有 sshd 時）
+  ShowDriverStore / Push / Remote         apps       讓系統監控 / 影視 / 相冊 AI 見到 GPU
+  FixMmio / AddPartition                  driverstore / loaders / module / service …
+                                          receive    HTTP 接收（沒有 sshd 時）
 ```
 
 ---
@@ -25,21 +26,22 @@ gpupv-windows.ps1                       gpupv-fnos.sh
 .\gpupv-windows.ps1 -Action Auto -GuestUser <guest 帳號> -GuestHost <guest ip> -SudoPrompt
 ```
 
-`Auto` = 自動偵測 VM → 自動取得 guest IP（有時候取不到，需要加上 `-GuestHost ip`）→ 缺 GPU 分區就自己分配（含 MMIO）並冷啟動 →
-上傳 guest 腳本與 `lxss\lib` loader → 上傳完整 DriverStore → 在 guest 執行 `setup` → 跑 gate。
+> 若系統禁止執行 `.ps1` 腳本，可改用：`powershell -ExecutionPolicy Bypass -File .\gpupv-windows.ps1 -Action Auto -GuestUser <guest 帳號> -GuestHost <guest ip> -SudoPrompt`
 
-只會問你：
+`Auto` = 自動偵測 VM → 自動取得 guest IP（透過 Hyper-V 整合服務；若取得失敗再指定 `-GuestHost <ip>`）→ 缺 GPU 分區就自動分配（含 MMIO）並冷啟動 → 上傳 guest 腳本與 `lxss\lib` loader → 上傳完整 DriverStore → 在 guest 執行 `setup` → 跑 gate 驗證。
 
-1. guest 的 user 和 sudo 密碼（~~要打好多次~~）
+執行過程中只會提示你：
+
+1. guest 的登入密碼（若未設定 SSH key）及本機隱藏輸入的 sudo 密碼（`-SudoPrompt` 只會詢問一次）
 2. 若需要分配分區：`Type YES to continue`（VM 會被關機再冷啟動）
 
-不用記任何旗標。若 VM 有多台、或 Hyper-V 拿不到 IP，它會**列出清單要你指定**。
+VM 名稱與 guest IP 會優先自動偵測；若主機有多台 VM 或無法透過 Hyper-V 取得 IP，腳本會列出清單供你指定。
 
 `Deploy` 實際做的事：SSH 進去 → 上傳 guest 腳本 → 把主機的 `nv_dispi.inf_amd64_<hash>` 整個資料夾打包成 tar → 上傳 → 在 guest 執行 `setup`（缺模組才編譯、鋪 DriverStore、裝開機服務）→ 把 gate 結果印回 Windows。
 
-guest 沒有 sshd 也可以：兩邊都支援純 HTTP 傳輸（`-Action Push` ↔ `gpupv-fnos.sh receive`）。
+> **`Auto` / `Deploy` 完成後代表底層 CUDA 與硬體編解碼已通過驗證（`verify`），但不會自動修改飛牛應用。** 若要讓飛牛「系統監控 / 影視 / 相冊 AI」識別 GPU，請在 guest 上接續執行 `sudo ./gpupv-fnos.sh apps install`（詳見下方「[讓飛牛應用見到 GPU](#讓飛牛應用見到-gpuapps)」）。
 
-> **sudo 密碼不能「一邊抓輸出、一邊等輸入」。** 如果 ssh 的輸出被接管（例如 `-Capture`），遠端 pty 的內容（含 `password:` 提示）會等到程序結束才一次吐出來，程式就會卡在等一個你看不到的密碼。工具因此**只串流、不接管**那一步。想完全不出現遠端提示，改用本機隱藏輸入：`-SudoPrompt`。
+guest 沒有 sshd 也可以：兩邊都支援純 HTTP 傳輸（`-Action Push` ↔ `gpupv-fnos.sh receive`）。
 
 ---
 
@@ -157,37 +159,30 @@ sudo ./gpupv-fnos.sh service install --selftest           # 開機自動載入 +
 
 ### 做法
 
-`apps install` 對每個服務各自開一個**獨立 mount namespace**，把合成目錄 bind 上
-`/sys/bus/pci/devices` 同 `/sys/class/drm`，裡面放一張假 `10de:<device>`
-（class `0x030000`、driver `nvidia`）。**真實 `/sys` 完全冇改**，其他服務不受影響。
+`apps install` 對每個服務各自建立一個**獨立 mount namespace**，將合成目錄 bind 掛載到 `/sys/bus/pci/devices` 與 `/sys/class/drm`，裡面放入虛擬的 `10de:<device>`（class `0x030000`、driver `nvidia`）。**真實 `/sys` 完全不會被修改**，其他服務不受影響。
 
 ```bash
-sudo ./gpupv-fnos.sh apps status      # 邊個服務見到卡、邊個已適配（唔使 root）
-sudo ./gpupv-fnos.sh apps install     # 全部裝；--only resmon,mediasrv,photo 可選
-sudo ./gpupv-fnos.sh apps verify      # 查運行中的服務，唔止查 unit file
+./gpupv-fnos.sh apps status           # 檢查哪些服務已見到卡、哪些已適配（不需 root）
+sudo ./gpupv-fnos.sh apps install     # 全部安裝；可用 --only resmon,mediasrv,photo 指定
+sudo ./gpupv-fnos.sh apps verify      # 檢查運行中的服務，而非僅檢查 unit file
 sudo ./gpupv-fnos.sh apps uninstall   # 還原（mediasrv.conf 由備份還原）
 ```
 
-`apps install` 會：
+`apps install` 會執行以下步驟：
 
-1. 用 `nvidia-smi` 讀 slot 同 device id（**不寫死**任何型號或版本）
-2. 建一次 view 做預檢 —— 建不到就喺呢一步失敗，唔會等到開機
-3. 為 `resmon_service` / `mediasrv` / `ai_manager` 寫 systemd drop-in + wrapper
-4. 改 `mediasrv.conf` 開 `gpu.enable` + `selectedGpuSequence`（**先備份**，重跑不覆蓋）
-5. 為相冊 AI 起一個 unix socket HTTP 代理，只對 `GET /rpc/v1/app/installed`
-   的回應補一條 `{"name":"Nvidia","source":"sysapp"}`，其餘原樣轉發
+1. 用 `nvidia-smi` 讀取 slot 與 device id（**不寫死**任何型號或版本）
+2. 先建一次 view 做預檢——若建立失敗會在此步驟立即中止，不會等到開機才出錯
+3. 為 `resmon_service` / `mediasrv` / `ai_manager` 建立 systemd drop-in 與 wrapper
+4. 修改 `mediasrv.conf` 開啟 `gpu.enable` 與 `selectedGpuSequence`（**先備份**，重跑不會覆蓋）
+5. 為相冊 AI 啟動一個 unix socket HTTP 代理，只對 `GET /rpc/v1/app/installed` 的回應補上一筆 `{"name":"Nvidia","source":"sysapp"}`，其餘請求原樣轉發
 
 ### 幾個不能省的細節
 
-- **`unshare -m --propagation slave` 的 `--propagation slave` 唔可以省。** 少了它，
-  服務啟動之後才掛上的網絡共享傳不進 namespace，影視轉碼會報 `file not found`。
-- **`mediasrv` 要兩條 by-path 都 `realpath()` 成功**，所以 `-card` 要指向一個真實存在的
-  `/dev/dri/cardN`（`mknod`，同 dxg card 同 major/minor），`-render` 指去 `renderD128`
-  （dxg 冇自己的 render node；NVIDIA 走 NVENC 唔經 VAAPI）。
-- **wrapper 建 view 失敗要 fallback 直接起服務**，寧願冇硬解都唔好令影視停機。
-- **唔好 bind-mount 整個 `/dev/dri`**，會蓋掉真實 card 節點；只建 `by-path/` 同一個額外 card 節點。
-- **代理重啟會令 ai_manager 的 bind mount 指向舊 socket**，所以 drop-in 用
-  `PartOf=fnos-gpup-ai-appcenter.service`，代理重啟會連帶重啟 ai_manager。
+- **`unshare -m --propagation slave` 的 `--propagation slave` 不能省略。** 少了它，服務啟動之後才掛載的網路共享無法傳進 namespace，影視轉碼會報 `file not found`。
+- **`mediasrv` 要求兩條 by-path 都必須 `realpath()` 成功**，因此 `-card` 要指向真實存在的 `/dev/dri/cardN`（以 `mknod` 建立，與 dxg card 相同的 major/minor），`-render` 則指向 `renderD128`（dxg 沒有自己的 render node；NVIDIA 走 NVENC，不經 VAAPI）。
+- **wrapper 建立 view 失敗時要 fallback 直接啟動服務**，寧可沒有硬解，也不可導致影視服務無法啟動。
+- **不要 bind-mount 整個 `/dev/dri`**，否則會覆蓋真實的 card 節點；只建立 `by-path/` 與一個額外的 card 節點。
+- **代理重啟會導致 `ai_manager` 的 bind mount 指向舊 socket**，因此 drop-in 使用 `PartOf=fnos-gpup-ai-appcenter.service`，代理重啟時會連帶重啟 `ai_manager`。
 
 ### 驗收
 
@@ -195,23 +190,18 @@ sudo ./gpupv-fnos.sh apps uninstall   # 還原（mediasrv.conf 由備份還原�
 sudo ./gpupv-fnos.sh apps verify
 ```
 
-四項：resmon / mediasrv 的 namespace 有無 NVIDIA PCI 裝置、ai_manager 的 socket inode
-是否等於代理的、`media.gpuInfo` 有無 `working:true`。
+檢查四項：`resmon` / `mediasrv` 的 namespace 內是否有 NVIDIA PCI 裝置、`ai_manager` 的 socket inode 是否與代理一致、`media.gpuInfo` 是否回報 `working:true`。
 
-**但呢啲仍然唔算完成。** 真正的驗收：
+**但這些仍不足以作為最終完成依據。** 真正的驗收標準如下：
 
-1. 系統監控出現 GPU 圖表，有 util / 顯存 / 溫度
-2. 影視播一段片揀低於原畫，Windows 工作管理員見到 **Video Encode** 有活動
-3. 相冊跑一張相做智能識別，GPU 有活動
+1. 系統監控出現 GPU 圖表，並顯示使用率（util）／顯存／溫度
+2. 影視播放一段影片並選擇低於原畫的畫質，Windows 工作管理員中可見 **Video Encode** 活動
+3. 相冊執行一張相片的智能識別，確認 GPU 有活動
 
 ### 兩個常見誤判
 
-- **「切換為硬解失敗」唔等於 GPU 壞。** 先睇播放器「播放信息」：`編碼方式: NVENC 編碼`
-  加 `轉碼幀率` 有數字，就證明 GPU 已經在用。`解碼方式: 軟解碼` 通常係片源問題 ——
-  NVDEC 只支援 h264 / hevc / vp8 / vp9 / av1 / mpeg1 / 2 / 4 / vc1 / mjpeg，
-  **RV40 / RM（RealVideo）冇硬件解碼器**，所以 `.rmvb` 永遠軟解。
-- **手機端「直接播放」完全唔經 NAS。** 原檔直送，由手機自己解碼；手機的 MediaCodec /
-  VideoToolbox 一樣冇 RV40。想手機用到 NAS 的 GPU，要揀低於「原畫」的畫質觸發轉碼。
+- **「切換為硬解失敗」不等於 GPU 故障。** 請先查看播放器「播放資訊」：只要顯示 `編碼方式: NVENC 編碼` 且 `轉碼幀率` 有數值，即代表 GPU 已經在運作。`解碼方式: 軟解碼` 通常是片源格式所致——NVDEC 僅支援 h264 / hevc / vp8 / vp9 / av1 / mpeg1 / 2 / 4 / vc1 / mjpeg，**RV40 / RM（RealVideo）沒有硬體解碼器**，因此 `.rmvb` 一律只能軟解。
+- **手機端「直接播放」完全不經過 NAS 轉碼。** 原檔會直接串流並由手機端自行解碼；手機的 MediaCodec / VideoToolbox 同樣不支援 RV40。若想讓手機端使用 NAS 的 GPU，請選擇低於「原畫」的畫質以觸發轉碼。
 
 ---
 
@@ -270,19 +260,15 @@ sudo ./gpupv-fnos.sh loaders install <從 C:\Windows\System32\lxss\lib 複製過
 
 ### 四、常見錯誤與真正的原因
 
-| 你看到                                                                                      | 其實是                                                                                                                                          |
-| ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `A parameter cannot be found that matches parameter name 'FixPartition'`                    | 磁碟上是舊版腳本。先跑 `-Action Version`，應該看到 `1.1.2`                                                                                      |
-| `host refused HighMemoryMappedIoSpace=256GB : ... Input string was not in a correct format` | 已修：`Set-VM` 要的是位元組數，不是 `"256GB"` 字串（1.1.1 起會先解析）                                                                          |
-| `You cannot call a method on a null-valued expression`                                      | 已修：`wc -l` 的輸出帶前導空白，解析前要先 trim（1.1.1）                                                                                        |
-| `gpupv-fnos.sh: line N: b: unbound variable`                                                | 已修：`local b` 宣告但未賦值就讀取，`set -u` 會中止函式（1.1.2）。這也是為什麼它會一邊報錯一邊印 OK                                             |
-| `tar: /tmp/gpupv/nvstore.tar: Cannot open` 搭配 `-SkipDriverStore`                          | 已修：跳過上傳時不會再去解包不存在的檔案，改為直接找 guest 上已部署的 payload（1.1.2）                                                          |
-| `dxg VMBus channels (0)`                                                                    | 這台 VM 沒有 GPU 分區（`/dev/dxg` 是模組載入時就建立的，不代表有 adapter）。用 `-Action Auto` 或 `AddPartition`                                 |
-| `no loaders at /usr/lib/wsl/lib`                                                            | loader 沒鋪。`Auto`/`Deploy` 會自動從 `lxss\lib` 送                                                                                             |
-| `nvidia-smi` 有表格但 `cuInit` 崩                                                           | DriverStore 被裁剪（少了 `nvinfo.pb` 等 metadata）                                                                                              |
-| `gcc: not found` / `Error 127`                                                              | 缺編譯器（fnOS 預設只有 `make`，沒有 `gcc`）。`sudo ./gpupv-fnos.sh deps --install`                                                             |
-| sudo 提示看不到                                                                             | 已修：privileged 步驟跑在 guest 的 pty（`script -q -e`）上，提示會即時 flush。若 console 仍吃不到，用 `-SudoPrompt`（本機隱藏輸入 → `sudo -S`） |
-| `av1_nvenc` 失敗                                                                            | GA104 沒有 AV1 編碼器，正常                                                                                                                     |
+| 你看到 | 其實是 |
+| --- | --- |
+| `dxg VMBus channels (0)` | 這台 VM 沒有 GPU 分區（`/dev/dxg` 是模組載入時就建立的，不代表有 adapter）。請用 `-Action Auto` 或 `AddPartition` |
+| `no loaders at /usr/lib/wsl/lib` | loader 未部署。`Auto` / `Deploy` 會自動從 `lxss\lib` 傳送 |
+| `nvidia-smi` 有表格但 `cuInit` 崩潰 | DriverStore 被裁剪（少了 `nvinfo.pb` 等 metadata） |
+| `gcc: not found` / `Error 127` | 缺編譯器（fnOS 預設只有 `make`，沒有 `gcc`）。執行 `sudo ./gpupv-fnos.sh deps --install` |
+| `av1_nvenc` 失敗 | GA104（如 RTX 3060 Ti / 3070 / 3080）沒有 AV1 編碼器，屬正常硬體限制 |
+| sudo 提示看不到 | 若 console 仍無法即時顯示遠端 pty 提示，請加上 `-SudoPrompt`（改用本機隱藏輸入 → `sudo -S`） |
+| 找不到 `-FixPartition` 等參數，或出現舊版腳本錯誤 | 磁碟上是舊版腳本。先跑 `-Action Version` 確認版本（應 `>= 1.1.2`；`1.1.1`–`1.1.2` 已修復 MMIO 字串解析、`wc -l` 空白、`set -u` 未定義變數及 `-SkipDriverStore` 解包問題） |
 
 ### 五、診斷工具
 
@@ -293,10 +279,11 @@ sudo ./gpupv-fnos.sh loaders install <從 C:\Windows\System32\lxss\lib 複製過
 
 `doctor` 第 4 步（`LD_DEBUG=files` 有沒有出現 `/usr/lib/wsl/drivers/...`）若為 0，代表問題在 payload 之前，換任何 lib 版本都不會好。
 
-完整的「症狀 → 層 → 修法」對照表：`docs/troubleshooting.md`；實測過程（含 6 個被推翻的假設）：`docs/success-report.md`
+完整的「症狀 → 層 → 修法」對照表見 [docs/troubleshooting.md](docs/troubleshooting.md)；實測過程（含 6 個被推翻的假設）見 [docs/success-report.md](docs/success-report.md)。
 
 ### 六、一定會踩到的坑
 
+- **sudo 密碼不能「一邊抓輸出、一邊等輸入」**。如果 ssh 的輸出被接管（例如 `-Capture`），遠端 pty 的內容（含 `password:` 提示）會等到程序結束才一次吐出來，程式就會卡在等一個看不到的密碼。因此工具在需要 sudo 的步驟**只串流、不接管**；想完全不出現遠端提示，可改用本機隱藏輸入 `-SudoPrompt`。
 - **不要用 WSL 分支的 `include/linux/hyperv.h` 去編 `dxgmodule.c`**。`struct hv_device` 會換掉，probe 讀錯 `hdev->channel` 偏移 → NULL deref（`address: 0x34`）→ 佔著 `device_mutex` → `modprobe` 卡在 `D`，而且 `vermagic` 完全正確，所有「這顆 .ko 對不對」檢查都會通過。本工具只補兩個 GPU-PV GUID，不動內核標頭，並且每次從**執行中的內核**重新推算預期偏移。
 - **自檢 unit 掛 `multi-user.target` 看不到 `graphical.target` 之後才載入的模組**，兩個 unit 都用 `After=graphical.target` / `WantedBy=graphical.target`。
 - **比驅動新的 ffmpeg**（自帶 9.x）會報 `Required: 13.1 Found: 13.0`，那是 ffmpeg 比驅動新，不是 GPU-PV 壞掉。`verify` 優先用 `/usr/bin/ffmpeg`。
@@ -364,15 +351,15 @@ sudo ./gpupv-fnos.sh deps --install
 | ✅     | `lsmod \| grep dxgkrnl` 模組已載入                                                                                         |
 | ✅     | Codec                                                                                                                      |
 | ✅     | CUDA/OpenCL                                                                                                                |
-| ❌     | fnOS 相冊/影視 GPU 識別，建議使用第三方 app，例如 Jellyfin                                                                 |
+| ✅     | fnOS 系統監控 / 影視轉碼（NVENC）/ 相冊 AI（透過 `apps` 子命令適配）                                                      |
 
 ## 開發
 
 ```bash
 bash tools/build-assets.sh     # src/* 有改才需要
 bash tools/build-single.sh     # 重新產生 gpupv-fnos.sh（會做 bash -n 檢查）
-bash tests/smoke.sh --no-build # 47 項，不動系統
-bash tests/e2e_deploy.sh       # 25 項，用假 ssh 跑完整 Deploy
+bash tests/smoke.sh --no-build # 本機煙霧測試（不動系統）
+bash tests/e2e_deploy.sh       # 用假 ssh 跑完整 Deploy 端到端測試
 make check                     # 語法 + PowerShell parser + pty probe
 ```
 

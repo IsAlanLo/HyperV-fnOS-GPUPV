@@ -50,6 +50,9 @@ guest 沒有 sshd 也可以：兩邊都支援純 HTTP 傳輸（`-Action Push` �
 | `gpupv-windows.ps1` | Windows 主機（系統管理員 PowerShell） | 主機檢查、GPU 分區/MMIO 修復、把 guest 整套裝好（SSH 或 HTTP） |
 | `gpupv-fnos.sh`     | Linux guest                           | 單一檔案：診斷、編譯模組、鋪 payload/loader、開機服務、驗證    |
 
+`gpupv-fnos.sh` 的 `apps` 子命令另外處理**應用層**：CUDA 通了不等於飛牛見到卡，
+系統監控 / 影視 / 相冊 AI 各自有獨立的枚舉邏輯，見下面「讓飛牛應用見到 GPU」。
+
 **不需要 ExHyperV 或任何第三方工具。** 兩個目錄的來源都是 Windows 本身：
 
 | 半邊    | guest 路徑                                        | 主機來源                                           |
@@ -131,6 +134,84 @@ sudo ./gpupv-fnos.sh service install --selftest           # 開機自動載入 +
 `av1_nvenc` 在 GA104（3060 Ti / 3070 / 3080）失敗屬硬體限制，不算故障。
 
 **`nvidia-smi` 正常不等於可用**，唯一驗收是 `cuInit(0) == 0` 加上真實編解碼 rc=0。沒有任何腳本的 `[STATUS: SUCCESS]` 或 exit code 可以取代它。
+
+---
+
+## 讓飛牛應用見到 GPU（`apps`）
+
+`verify` 全綠之後，`nvidia-smi` 正常、`cuInit` 正常、NVENC 正常 —— 但打開飛牛：
+
+- 系統監控**沒有 GPU 圖表**
+- 影視設定**見不到顯卡**，只能軟解
+- 相冊 AI 的加速開關**開不着**
+
+三個都是應用層自己的枚舉邏輯，跟 CUDA 通不通無關。
+
+### 為甚麼會這樣
+
+| 應用 | 它怎麼找 GPU | GPU-P 下為甚麼找不到 |
+| --- | --- | --- |
+| 系統監控（`libhwinfo`） | libpci 掃 `/sys/bus/pci/devices`，只認 class `0x0300` / `0x0302` / `0x0380` | 唯一的 PCI 裝置是 Microsoft `1414:008e`（class `0x030200`、driver `dxgkrnl`），掃到 0 張 |
+| 影視（`mediasrv`） | 同上，另外 `realpath()` `/dev/dri/by-path/pci-<slot>-{card,render}` | 兩條 by-path 都不存在，而且**任何一條解析失敗就靜靜跳過張卡**，不報錯 |
+| 相冊 AI（`ai_manager`） | 向 resmon 拿 GPU 清單，**再**查應用中心已安裝清單有 `Nvidia@sysapp` | GPU-P 用宿主的 WSL 庫，不裝 PCI 驅動，所以那個套件永遠不存在 |
+
+### 做法
+
+`apps install` 對每個服務各自開一個**獨立 mount namespace**，把合成目錄 bind 上
+`/sys/bus/pci/devices` 同 `/sys/class/drm`，裡面放一張假 `10de:<device>`
+（class `0x030000`、driver `nvidia`）。**真實 `/sys` 完全冇改**，其他服務不受影響。
+
+```bash
+sudo ./gpupv-fnos.sh apps status      # 邊個服務見到卡、邊個已適配（唔使 root）
+sudo ./gpupv-fnos.sh apps install     # 全部裝；--only resmon,mediasrv,photo 可選
+sudo ./gpupv-fnos.sh apps verify      # 查運行中的服務，唔止查 unit file
+sudo ./gpupv-fnos.sh apps uninstall   # 還原（mediasrv.conf 由備份還原）
+```
+
+`apps install` 會：
+
+1. 用 `nvidia-smi` 讀 slot 同 device id（**不寫死**任何型號或版本）
+2. 建一次 view 做預檢 —— 建不到就喺呢一步失敗，唔會等到開機
+3. 為 `resmon_service` / `mediasrv` / `ai_manager` 寫 systemd drop-in + wrapper
+4. 改 `mediasrv.conf` 開 `gpu.enable` + `selectedGpuSequence`（**先備份**，重跑不覆蓋）
+5. 為相冊 AI 起一個 unix socket HTTP 代理，只對 `GET /rpc/v1/app/installed`
+   的回應補一條 `{"name":"Nvidia","source":"sysapp"}`，其餘原樣轉發
+
+### 幾個不能省的細節
+
+- **`unshare -m --propagation slave` 的 `--propagation slave` 唔可以省。** 少了它，
+  服務啟動之後才掛上的網絡共享傳不進 namespace，影視轉碼會報 `file not found`。
+- **`mediasrv` 要兩條 by-path 都 `realpath()` 成功**，所以 `-card` 要指向一個真實存在的
+  `/dev/dri/cardN`（`mknod`，同 dxg card 同 major/minor），`-render` 指去 `renderD128`
+  （dxg 冇自己的 render node；NVIDIA 走 NVENC 唔經 VAAPI）。
+- **wrapper 建 view 失敗要 fallback 直接起服務**，寧願冇硬解都唔好令影視停機。
+- **唔好 bind-mount 整個 `/dev/dri`**，會蓋掉真實 card 節點；只建 `by-path/` 同一個額外 card 節點。
+- **代理重啟會令 ai_manager 的 bind mount 指向舊 socket**，所以 drop-in 用
+  `PartOf=fnos-gpup-ai-appcenter.service`，代理重啟會連帶重啟 ai_manager。
+
+### 驗收
+
+```bash
+sudo ./gpupv-fnos.sh apps verify
+```
+
+四項：resmon / mediasrv 的 namespace 有無 NVIDIA PCI 裝置、ai_manager 的 socket inode
+是否等於代理的、`media.gpuInfo` 有無 `working:true`。
+
+**但呢啲仍然唔算完成。** 真正的驗收：
+
+1. 系統監控出現 GPU 圖表，有 util / 顯存 / 溫度
+2. 影視播一段片揀低於原畫，Windows 工作管理員見到 **Video Encode** 有活動
+3. 相冊跑一張相做智能識別，GPU 有活動
+
+### 兩個常見誤判
+
+- **「切換為硬解失敗」唔等於 GPU 壞。** 先睇播放器「播放信息」：`編碼方式: NVENC 編碼`
+  加 `轉碼幀率` 有數字，就證明 GPU 已經在用。`解碼方式: 軟解碼` 通常係片源問題 ——
+  NVDEC 只支援 h264 / hevc / vp8 / vp9 / av1 / mpeg1 / 2 / 4 / vc1 / mjpeg，
+  **RV40 / RM（RealVideo）冇硬件解碼器**，所以 `.rmvb` 永遠軟解。
+- **手機端「直接播放」完全唔經 NAS。** 原檔直送，由手機自己解碼；手機的 MediaCodec /
+  VideoToolbox 一樣冇 RV40。想手機用到 NAS 的 GPU，要揀低於「原畫」的畫質觸發轉碼。
 
 ---
 
@@ -301,6 +382,11 @@ MIT — 見 [LICENSE](LICENSE)。
 
 ## 參考資料 & 鳴謝
 
+- **[chenkedi](https://club.fnnas.com/forum.php?mod=viewthread&tid=73297)** — 飛牛論壇
+  〈[飞牛使用HyperV vGPU 进行相册AI加速和影视转码方案](https://club.fnnas.com/forum.php?mod=viewthread&tid=73297)〉。
+  **`apps` 子命令的核心思路來自這篇**：把 WSL2 的 `dxgkrnl` 編到飛牛內核，再修正
+  影視 / 相冊 / 系統監控對 vGPU 的識別。本 repo 只是把它做成可重複執行的工具，
+  並補上 `mediasrv` 的 by-path 細節與相冊 AI 的應用中心代理。
 - [microsoft/WSL2-Linux-Kernel](https://github.com/microsoft/WSL2-Linux-Kernel) — `dxgkrnl` 原始碼
 - [microsoft/libdxg](https://github.com/microsoft/libdxg) — uapi 標頭
 - [Justsenger/ExHyperV](https://github.com/Justsenger/ExHyperV) — GPU-PV 的前置研究與 Windows 端分配方式

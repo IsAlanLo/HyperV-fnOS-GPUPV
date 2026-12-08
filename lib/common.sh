@@ -46,6 +46,8 @@ asset_write() {
 		http_put_server.py)  var=GPUPV_ASSET_HTTP_PUT_SERVER_B64 ;;
 		ldpreload_trace.c)   var=GPUPV_ASSET_LDPRELOAD_TRACE_B64 ;;
 		abi_gates.sh)        var=GPUPV_ASSET_ABI_GATES_B64 ;;
+		prepare_gpu_view.py) var=GPUPV_ASSET_PREPARE_GPU_VIEW_B64 ;;
+		appcenter_proxy.py)  var=GPUPV_ASSET_APPCENTER_PROXY_B64 ;;
 		*) return 1 ;;
 	esac
 	if [ -f "$SELF_DIR/src/$name" ]; then

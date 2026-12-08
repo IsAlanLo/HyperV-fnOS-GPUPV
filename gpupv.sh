@@ -9,6 +9,7 @@
 #   module       fetch + build dxgkrnl for THIS kernel, verify, install, restore
 #   driverstore  compare / install / roll back the host's nv_dispi folder
 #   service      boot loader + self-test units
+#   apps         make 系统监控 / 影视 / 相册AI see the GPU-P device
 #   receive      HTTP PUT receiver (when the Windows host has no SSH path)
 #   report       markdown evidence file
 #
@@ -28,7 +29,7 @@ if [ -f "$SELF_DIR/lib/common.sh" ]; then
 	# modular checkout: source the parts (the single-file build inlines them)
 	# shellcheck source=lib/common.sh
 	. "$SELF_DIR/lib/common.sh"
-	for m in deps triage verify doctor module driverstore loaders service serve; do
+	for m in deps triage verify doctor module driverstore loaders service serve apps; do
 		# shellcheck disable=SC1090
 		. "$SELF_DIR/lib/$m.sh"
 	done
@@ -69,6 +70,12 @@ usage: sudo ./gpupv-fnos.sh <command> [options]
   service install [--selftest]
   service status
   service uninstall
+
+  apps status                which fnOS apps see the GPU, and which are adapted
+  apps install [--only LIST] make 系统监控 / 影视 / 相册AI see the GPU-P device
+                             (LIST = resmon,mediasrv,photo; default all present)
+  apps verify                check the running services, not just the unit files
+  apps uninstall [--only LIST]  undo it (restores mediasrv.conf from the backup)
 
   help | version
 
@@ -185,6 +192,7 @@ main() {
 		driverstore|ds)     cmd_driverstore "$@" ;;
 		loaders|wl)         cmd_loaders "$@" ;;
 		service)            cmd_service "$@" ;;
+		apps)               cmd_apps "$@" ;;
 		receive|serve)      cmd_receive "$@" ;;
 		version|--version|-V) echo "gpupv-fnos.sh $GPUPV_VERSION" ;;
 		help|--help|-h)     usage ;;

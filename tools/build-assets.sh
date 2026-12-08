@@ -27,6 +27,10 @@ OUT=lib/assets.sh
 		"'$(base64 -w0 src/ldpreload_trace.c)'"
 	printf '%s=%s\n' GPUPV_ASSET_ABI_GATES_B64 \
 		"'$(base64 -w0 lib/abi_gates.sh)'"
+	printf '%s=%s\n' GPUPV_ASSET_PREPARE_GPU_VIEW_B64 \
+		"'$(base64 -w0 src/prepare_gpu_view.py)'"
+	printf '%s=%s\n' GPUPV_ASSET_APPCENTER_PROXY_B64 \
+		"'$(base64 -w0 src/appcenter_proxy.py)'"
 } > "$OUT"
 bash -n "$OUT" || { echo "!! $OUT has a syntax error" >&2; exit 1; }
 printf 'wrote %s (%s bytes)\n' "$OUT" "$(stat -c%s "$OUT")"
